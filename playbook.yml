@@ -1,0 +1,6 @@
+---
+- name: Deploy self-hosted APT repository
+  hosts: all
+  become: yes
+  roles:
+    - aptly_repo

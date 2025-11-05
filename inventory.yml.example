@@ -1,0 +1,4 @@
+all:
+  hosts:
+    repo.example.com:
+      ansible_user: ubuntu

@@ -1,0 +1,28 @@
+---
+# Ansible Lint configuration
+
+# Exclude paths that don't need linting
+exclude_paths:
+  - .cache/
+  - .git/
+  - inventory.yml.example
+  - roles/aptly_repo/files/
+
+# Skip certain rules if needed
+skip_list:
+  - yaml[line-length]         # Allow longer lines in some cases
+  - yaml[trailing-spaces]     # Ignore trailing spaces
+  - yaml[empty-lines]         # Ignore empty lines
+  - name[template]            # Allow template variable names
+  - var-naming[no-role-prefix] # Variables in vars files are fine without prefix
+  - fqcn[action-core]         # Allow short module names
+  - yaml[truthy]              # Allow yes/no instead of true/false
+  - ignore-errors             # Allow ignore_errors where needed
+  - no-changed-when           # Allow commands without changed_when
+  - risky-file-permissions    # Allow default permissions
+  - risky-shell-pipe          # Allow pipes in shell commands
+  - command-instead-of-module # Allow command module usage
+  - package-latest            # Allow latest for aptly package
+  - literal-compare           # Allow literal comparisons
+  - name[casing]              # Allow lowercase handler names
+  - key-order                 # Allow flexible key order

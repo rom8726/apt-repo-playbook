@@ -1,0 +1,516 @@
+---
+- name: Add PostgreSQL GPG key
+  apt_key:
+    url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+    state: present
+  ignore_errors: yes
+
+- name: Add aptly GPG key first
+  apt_key:
+    url: https://www.aptly.info/pubkey.txt
+    state: present
+  when: ansible_os_family == "Debian"
+  ignore_errors: yes
+  register: aptly_key_result
+
+- name: Check aptly repository availability
+  uri:
+    url: "https://repo.aptly.info/"
+    method: GET
+    status_code: [200, 301, 302]
+    timeout: 5
+  when: ansible_os_family == "Debian"
+  register: repo_check
+  ignore_errors: yes
+  failed_when: false
+
+- name: Add aptly official repository
+  apt_repository:
+    repo: "deb https://repo.aptly.info/ {{ ansible_distribution_release | default('stable') | lower }} main"
+    state: present
+    filename: aptly
+    update_cache: no
+  when: 
+    - ansible_os_family == "Debian"
+    - repo_check.status | default(0) in [200, 301, 302] or repo_check is failed
+  timeout: 30
+  ignore_errors: yes
+
+- name: Update apt cache after adding repository (skip if repo unavailable)
+  command: apt-get update -o Acquire::http::Timeout=30
+  when: 
+    - ansible_os_family == "Debian"
+    - repo_check.status | default(0) in [200, 301, 302]
+  async: 180
+  poll: 15
+  ignore_errors: yes
+  register: apt_update_result
+
+- name: Install required packages (excluding aptly)
+  apt:
+    name:
+      - gnupg
+      - nginx
+      - certbot
+      - python3-certbot-nginx
+    state: present
+    update_cache: yes
+
+- name: Check if aptly is installed
+  command: which aptly
+  register: aptly_installed
+  changed_when: false
+  failed_when: false
+
+- name: Check current aptly version if installed
+  command: aptly version
+  register: aptly_current_version
+  changed_when: false
+  failed_when: false
+  when: aptly_installed.rc == 0
+
+- name: Install or upgrade aptly from official repository
+  apt:
+    name: aptly
+    state: latest
+    update_cache: yes
+    force: yes
+  when: 
+    - ansible_os_family == "Debian"
+    - repo_check.status | default(0) in [200, 301, 302] or repo_check is failed
+  timeout: 120
+  ignore_errors: yes
+  register: aptly_install_result
+  changed_when: aptly_install_result.rc is defined and aptly_install_result.rc == 0
+  failed_when: false
+
+- name: Check if aptly installation from repo succeeded
+  set_fact:
+    aptly_install_succeeded: "{{ aptly_install_result.rc is defined and aptly_install_result.rc == 0 }}"
+  when: ansible_os_family == "Debian"
+
+- name: Install aptly from GitHub releases if repository failed
+  block:
+    - name: Get latest aptly release from GitHub
+      uri:
+        url: https://api.github.com/repos/aptly-dev/aptly/releases/latest
+        method: GET
+        return_content: yes
+        timeout: 30
+      register: aptly_release
+      ignore_errors: yes
+      when: not aptly_install_succeeded | default(false)
+
+    - name: Find deb package in release assets
+      set_fact:
+        aptly_deb_url: "{{ aptly_release.json.assets | selectattr('name', 'match', '.*_amd64\\.deb$') | map(attribute='browser_download_url') | first | default('') }}"
+      when: 
+        - not aptly_install_succeeded | default(false)
+        - aptly_release.status | default(0) == 200
+        - aptly_release.json.assets is defined
+
+    - name: Download aptly deb package
+      get_url:
+        url: "{{ aptly_deb_url }}"
+        dest: /tmp/aptly.deb
+        timeout: 120
+      when: 
+        - not aptly_install_succeeded | default(false)
+        - aptly_deb_url | default('') != ''
+        - aptly_release.status | default(0) == 200
+
+    - name: Install aptly from deb package
+      apt:
+        deb: /tmp/aptly.deb
+        state: present
+      when: 
+        - not aptly_install_succeeded | default(false)
+        - aptly_deb_url | default('') != ''
+        - aptly_release.status | default(0) == 200
+
+    - name: Install dependencies for aptly
+      apt:
+        name:
+          - libssl3
+          - ca-certificates
+        state: present
+        update_cache: yes
+      when: 
+        - not aptly_install_succeeded | default(false)
+        - aptly_deb_url | default('') != ''
+        - aptly_release.status | default(0) == 200
+      ignore_errors: yes
+
+    - name: Clean up downloaded deb package
+      file:
+        path: /tmp/aptly.deb
+        state: absent
+      when: aptly_deb_url | default('') != ''
+  when: 
+    - ansible_os_family == "Debian"
+    - not aptly_install_succeeded | default(false)
+
+- name: Check aptly version
+  command: aptly version
+  register: aptly_version
+  changed_when: false
+  failed_when: false
+
+- name: Ensure directories exist
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /var/www/aptly
+    - /var/www/aptly/public
+    - "{{ aptly_packages_dir }}"
+
+
+- name: Check if GPG key exists
+  command: gpg --list-keys "{{ aptly_gpg_email }}"
+  register: gpg_check
+  failed_when: false
+  changed_when: false
+
+- name: Generate GPG key if not present
+  shell: |
+    cat > keyparams <<EOF
+    %echo Generating a repo key
+    Key-Type: RSA
+    Key-Length: 4096
+    Name-Real: {{ aptly_gpg_name }}
+    Name-Email: {{ aptly_gpg_email }}
+    Expire-Date: 0
+    %no-protection
+    %commit
+    %echo done
+    EOF
+    gpg --batch --gen-key keyparams
+    rm keyparams
+  when: gpg_check.rc != 0
+
+- name: Check if aptly repo exists
+  command: aptly repo show "{{ aptly_repo_name }}"
+  register: repo_check
+  failed_when: false
+  changed_when: false
+
+- name: Create aptly repo if not exists
+  command: >
+    aptly repo create
+    -comment="{{ aptly_repo_comment }}"
+    -component={{ aptly_component }}
+    -distribution={{ aptly_distribution }}
+    {{ aptly_repo_name }}
+  when: repo_check.rc != 0
+
+
+# Upload local .deb packages from role files/
+- name: Upload .deb packages to server
+  copy:
+    src: "{{ item }}"
+    dest: "{{ aptly_packages_dir }}/"
+    mode: '0644'
+  with_fileglob:
+    - "{{ role_path }}/files/*.deb"
+
+- name: Find .deb packages
+  find:
+    paths: "{{ aptly_packages_dir }}"
+    patterns: "*.deb"
+  register: deb_files
+
+- name: Add new .deb packages to repo
+  command: aptly repo add "{{ aptly_repo_name }}" "{{ item.path }}"
+  loop: "{{ deb_files.files }}"
+  when: deb_files.matched > 0
+  register: add_packages_results
+  failed_when: false
+
+- name: Display aptly version for debugging
+  debug:
+    msg: "Aptly version: {{ aptly_version.stdout | default('unknown') }}"
+  when: deb_files.matched > 0
+
+- name: Check package addition results
+  fail:
+    msg: "Failed to add packages. Aptly version {{ aptly_version.stdout | default('unknown') }} may not support zst compression. Please ensure you're using aptly >= 1.5.0 from official repository."
+  when: 
+    - deb_files.matched > 0
+    - add_packages_results.results | selectattr('rc', 'ne', 0) | list | length > 0
+
+- name: Check if Release file exists
+  stat:
+    path: /var/www/aptly/public/dists/{{ aptly_distribution }}/{{ aptly_component }}/Release
+  register: release_file_check
+
+- name: Get existing publish information
+  command: aptly publish list -raw
+  register: existing_publishes
+  changed_when: false
+  failed_when: false
+
+- name: Drop existing publish if Release file is missing
+  shell: |
+    PUBLISH_PATH="/var/www/aptly/public"
+    # Get the exact publish line for our distribution
+    PUBLISH_LINE=$(aptly publish list -raw 2>/dev/null | grep "{{ aptly_distribution }}" | head -1)
+    
+    if [ -n "$PUBLISH_LINE" ]; then
+      # Parse the publish line to get distribution and storage
+      # Example: "stable var/www/aptly/public [amd64] publishes {floxyctl: [floxyctl-repo]: ...}"
+      DIST=$(echo "$PUBLISH_LINE" | awk '{print $1}')
+      STORAGE=$(echo "$PUBLISH_LINE" | awk '{print $2}')
+      
+      # Try to drop with the exact format from the list
+      if [ -n "$STORAGE" ] && [ "$STORAGE" != "[amd64]" ]; then
+        aptly publish drop "$DIST" "$STORAGE" || true
+      else
+        # If storage format is different, try common formats
+        aptly publish drop "$DIST" "$PUBLISH_PATH" || true
+        aptly publish drop "$DIST" "var/www/aptly/public" || true
+        aptly publish drop "$DIST" filesystem:public:"$PUBLISH_PATH" || true
+      fi
+      sleep 1
+    fi
+  when: not release_file_check.stat.exists | default(false)
+  ignore_errors: yes
+
+- name: Clean up publish directory if Release file is missing
+  file:
+    path: "{{ nginx_root }}/dists/{{ aptly_distribution }}"
+    state: absent
+  when: not release_file_check.stat.exists | default(false)
+
+- name: Verify repository structure after publish
+  command: find /var/www/aptly/public/dists -name "Release" -type f
+  register: release_files
+  changed_when: false
+  failed_when: false
+
+- name: Debug repository structure
+  debug:
+    msg: "Found Release files: {{ release_files.stdout_lines }}"
+  when: release_files.stdout_lines | length > 0
+
+- name: Check repository directory structure
+  command: find /var/www/aptly/public/dists -type f -name "Packages" -o -name "Release" | head -20
+  register: repo_files_check
+  changed_when: false
+  failed_when: false
+
+- name: Debug repository files
+  debug:
+    msg: "Repository files: {{ repo_files_check.stdout_lines }}"
+  when: repo_files_check.stdout_lines | length > 0
+
+- name: Ensure nginx root parent directory exists
+  file:
+    path: /var/www/aptly
+    state: directory
+    mode: '0755'
+
+- name: Drop existing publish if dists directory is missing
+  shell: |
+    PUBLISH_PATH="var/www/aptly/public"
+    DISTRIBUTION="{{ aptly_distribution }}"
+    REAL_PATH="/var/www/aptly/public"
+    
+    # Remove symlink if exists
+    if [ -L "$REAL_PATH" ]; then
+      rm -f "$REAL_PATH"
+    fi
+    
+    # Drop all publishes for this distribution
+    PUBLISH_LIST=$(aptly publish list -raw 2>/dev/null | grep "$DISTRIBUTION" || echo "")
+    while IFS= read -r line; do
+      if [ -n "$line" ]; then
+        STORAGE=$(echo "$line" | awk '{print $2}')
+        if [ -n "$STORAGE" ]; then
+          aptly publish drop $DISTRIBUTION "$STORAGE" 2>/dev/null || true
+        fi
+      fi
+    done <<< "$PUBLISH_LIST"
+    sleep 1
+    # Clean up the directory structure aptly created
+    rm -rf "/root/.aptly/public/$PUBLISH_PATH" 2>/dev/null || true
+  ignore_errors: yes
+
+- name: Publish the repo (initial or update)
+  shell: |
+    PUBLISH_PATH="var/www/aptly/public"
+    DISTRIBUTION="{{ aptly_distribution }}"
+    COMPONENT="{{ aptly_component }}"
+    ARCHITECTURE="{{ aptly_architectures }}"
+    REAL_PATH="/var/www/aptly/public"
+    
+    # Check if dists directory exists in real path
+    if [ ! -d "$REAL_PATH/dists" ]; then
+      # Create new publish (aptly will create in /root/.aptly/public/var/www/aptly/public)
+      aptly publish repo -architectures="$ARCHITECTURE" -distribution="$DISTRIBUTION" -gpg-key="{{ aptly_gpg_email }}" {{ aptly_repo_name }} $PUBLISH_PATH
+      
+      # Create symlink from real path to aptly's path
+      mkdir -p "$(dirname "$REAL_PATH")" || true
+      # Remove if exists as directory or file
+      if [ -e "$REAL_PATH" ] && [ ! -L "$REAL_PATH" ]; then
+        rm -rf "$REAL_PATH" 2>/dev/null || true
+      fi
+      # Create symlink if it doesn't exist
+      if [ ! -L "$REAL_PATH" ]; then
+        ln -sf "/root/.aptly/public/$PUBLISH_PATH" "$REAL_PATH"
+      fi
+    else
+      # Check if Release and Packages files exist
+      RELEASE_FILE="$REAL_PATH/dists/$DISTRIBUTION/$COMPONENT/Release"
+      PACKAGES_FILE="$REAL_PATH/dists/$DISTRIBUTION/$COMPONENT/binary-$ARCHITECTURE/Packages"
+      
+      if [ -f "$RELEASE_FILE" ] && [ -f "$PACKAGES_FILE" ]; then
+        # Update existing publish
+        PUBLISH_INFO=$(aptly publish list -raw 2>/dev/null | grep "$DISTRIBUTION" | head -1)
+        if [ -n "$PUBLISH_INFO" ]; then
+          STORAGE=$(echo "$PUBLISH_INFO" | awk '{print $2}')
+          if [ -n "$STORAGE" ]; then
+            aptly publish update $DISTRIBUTION "$STORAGE"
+          fi
+        fi
+      else
+        # Files missing, recreate publish
+        PUBLISH_INFO=$(aptly publish list -raw 2>/dev/null | grep "$DISTRIBUTION" | head -1)
+        if [ -n "$PUBLISH_INFO" ]; then
+          STORAGE=$(echo "$PUBLISH_INFO" | awk '{print $2}')
+          if [ -n "$STORAGE" ]; then
+            aptly publish drop $DISTRIBUTION "$STORAGE" 2>/dev/null || true
+          fi
+          sleep 1
+        fi
+        rm -rf "/root/.aptly/public/$PUBLISH_PATH" 2>/dev/null || true
+        rm -rf "$REAL_PATH/dists" 2>/dev/null || true
+        aptly publish repo -architectures="$ARCHITECTURE" -distribution="$DISTRIBUTION" -gpg-key="{{ aptly_gpg_email }}" {{ aptly_repo_name }} $PUBLISH_PATH
+        # Ensure symlink exists
+        mkdir -p "$(dirname "$REAL_PATH")" || true
+        if [ -e "$REAL_PATH" ] && [ ! -L "$REAL_PATH" ]; then
+          rm -rf "$REAL_PATH" 2>/dev/null || true
+        fi
+        if [ ! -L "$REAL_PATH" ]; then
+          ln -sf "/root/.aptly/public/$PUBLISH_PATH" "$REAL_PATH"
+        fi
+      fi
+    fi
+
+- name: Verify Packages file exists after publish
+  stat:
+    path: /var/www/aptly/public/dists/{{ aptly_distribution }}/{{ aptly_component }}/binary-{{ aptly_architectures }}/Packages
+  register: packages_file_check
+
+- name: Debug repository structure after publish
+  shell: |
+    echo "=== Repository structure ==="
+    find /var/www/aptly/public/dists -type f | sort
+    echo ""
+    echo "=== Looking for Packages file ==="
+    find /var/www/aptly/public/dists -name "Packages" -type f
+    echo ""
+    echo "=== Looking for Release file ==="
+    find /var/www/aptly/public/dists -name "Release" -type f
+  register: repo_structure_debug
+  changed_when: false
+  failed_when: false
+
+- name: Show repository structure
+  debug:
+    msg: "{{ repo_structure_debug.stdout_lines }}"
+  when: repo_structure_debug.stdout_lines | length > 0
+
+- name: Export public GPG key
+  command: >
+    gpg --armor --export "{{ aptly_gpg_email }}"
+  register: gpg_key
+  changed_when: false
+
+- name: Save public GPG key
+  copy:
+    content: "{{ gpg_key.stdout }}"
+    dest: "{{ nginx_root }}/public.key"
+    mode: '0644'
+
+- name: Configure Nginx
+  template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/sites-available/aptly.conf
+  notify: restart nginx
+
+- name: Enable Nginx site
+  file:
+    src: /etc/nginx/sites-available/aptly.conf
+    dest: /etc/nginx/sites-enabled/aptly.conf
+    state: link
+    force: yes
+  notify: restart nginx
+
+- name: Disable default Nginx site
+  file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: restart nginx
+
+- name: Ensure Nginx is running
+  service:
+    name: nginx
+    state: started
+    enabled: yes
+
+- name: Ensure webroot directory exists for Let's Encrypt
+  file:
+    path: "{{ nginx_root }}/.well-known/acme-challenge"
+    state: directory
+    mode: '0755'
+    recurse: yes
+
+- name: Check if Let's Encrypt certificate exists
+  stat:
+    path: /etc/letsencrypt/live/{{ nginx_domain }}/fullchain.pem
+  register: cert_check
+
+- name: Obtain Let's Encrypt certificate using webroot
+  command: >
+    certbot certonly
+    --webroot
+    --webroot-path={{ nginx_root }}
+    --non-interactive
+    --agree-tos
+    --email {{ aptly_gpg_email }}
+    -d {{ nginx_domain }}
+    --keep-until-expiring
+  when: cert_check.stat.exists == false
+  register: certbot_result
+  changed_when: "'Successfully received certificate' in certbot_result.stdout or 'already exists' in certbot_result.stdout"
+  failed_when: false
+  ignore_errors: yes
+
+- name: Check if certificate was obtained successfully
+  stat:
+    path: /etc/letsencrypt/live/{{ nginx_domain }}/fullchain.pem
+  register: cert_check_after
+
+- name: Set SSL enabled flag
+  set_fact:
+    nginx_ssl_enabled: "{{ cert_check_after.stat.exists | bool }}"
+
+- name: Update Nginx configuration for SSL
+  template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/sites-available/aptly.conf
+  notify: restart nginx
+
+- name: Restart Nginx
+  service:
+    name: nginx
+    state: restarted
+
+- name: Setup certbot renewal cron job
+  cron:
+    name: "Certbot renewal"
+    minute: "0"
+    hour: "3"
+    job: "/usr/bin/certbot renew --quiet --post-hook 'systemctl reload nginx'"

@@ -1,0 +1,11 @@
+aptly_repo_name: "my-apt-repo"
+aptly_repo_comment: "Repository for my apt packages"
+aptly_distribution: "stable"
+aptly_component: "main"
+aptly_architectures: "amd64"
+aptly_gpg_name: "my-apt-repo Repo Key"
+aptly_gpg_email: "my-apt-repo@example.com"
+nginx_root: "/var/www/aptly/public"
+aptly_packages_dir: "/opt/packages/my-apt-repo"
+nginx_domain: "apt.example.com"
+nginx_ssl_enabled: false
