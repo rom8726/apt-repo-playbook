@@ -10,3 +10,5 @@ roles/aptly_repo/vars/floxyctl.yml
 *.tar.lz
 *.tar.lzo
 *.tar.lrz
+.idea/
+.vscode/

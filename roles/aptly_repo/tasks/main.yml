@@ -326,14 +326,14 @@
     
     # Drop all publishes for this distribution
     PUBLISH_LIST=$(aptly publish list -raw 2>/dev/null | grep "$DISTRIBUTION" || echo "")
-    while IFS= read -r line; do
+    echo "$PUBLISH_LIST" | while IFS= read -r line; do
       if [ -n "$line" ]; then
         STORAGE=$(echo "$line" | awk '{print $2}')
         if [ -n "$STORAGE" ]; then
           aptly publish drop $DISTRIBUTION "$STORAGE" 2>/dev/null || true
         fi
       fi
-    done <<< "$PUBLISH_LIST"
+    done
     sleep 1
     # Clean up the directory structure aptly created
     rm -rf "/root/.aptly/public/$PUBLISH_PATH" 2>/dev/null || true
@@ -346,11 +346,36 @@
     COMPONENT="{{ aptly_component }}"
     ARCHITECTURE="{{ aptly_architectures }}"
     REAL_PATH="/var/www/aptly/public"
+    APTLY_PATH="/root/.aptly/public/$PUBLISH_PATH"
     
     # Check if dists directory exists in real path
     if [ ! -d "$REAL_PATH/dists" ]; then
+      # Check if publish already exists in aptly and drop it
+      echo "Checking for existing publish..."
+      PUBLISH_INFO=$(aptly publish list -raw 2>/dev/null | grep "$DISTRIBUTION" | head -1 || echo "")
+      if [ -n "$PUBLISH_INFO" ]; then
+        # Try to extract storage/path from the line
+        # Format can be: "stable var/www/aptly/public [amd64] publishes..."
+        STORAGE=$(echo "$PUBLISH_INFO" | awk '{print $2}')
+        if [ -n "$STORAGE" ] && [ "$STORAGE" != "[amd64]" ] && [ "$STORAGE" != "[arm64]" ]; then
+          echo "Dropping existing publish: $DISTRIBUTION $STORAGE"
+          aptly publish drop $DISTRIBUTION "$STORAGE" 2>/dev/null || true
+        fi
+        # Also try with PUBLISH_PATH directly
+        aptly publish drop $DISTRIBUTION "$PUBLISH_PATH" 2>/dev/null || true
+        sleep 1
+        rm -rf "$APTLY_PATH" 2>/dev/null || true
+      fi
+      
       # Create new publish (aptly will create in /root/.aptly/public/var/www/aptly/public)
+      echo "Creating new publish..."
       aptly publish repo -architectures="$ARCHITECTURE" -distribution="$DISTRIBUTION" -gpg-key="{{ aptly_gpg_email }}" {{ aptly_repo_name }} $PUBLISH_PATH
+      
+      # Verify publish was created
+      if [ ! -d "$APTLY_PATH" ]; then
+        echo "ERROR: Aptly publish directory was not created at $APTLY_PATH"
+        exit 1
+      fi
       
       # Create symlink from real path to aptly's path
       mkdir -p "$(dirname "$REAL_PATH")" || true
@@ -360,7 +385,8 @@
       fi
       # Create symlink if it doesn't exist
       if [ ! -L "$REAL_PATH" ]; then
-        ln -sf "/root/.aptly/public/$PUBLISH_PATH" "$REAL_PATH"
+        ln -sf "$APTLY_PATH" "$REAL_PATH"
+        echo "Created symlink: $REAL_PATH -> $APTLY_PATH"
       fi
     else
       # Check if Release and Packages files exist
@@ -369,6 +395,7 @@
       
       if [ -f "$RELEASE_FILE" ] && [ -f "$PACKAGES_FILE" ]; then
         # Update existing publish
+        echo "Updating existing publish..."
         PUBLISH_INFO=$(aptly publish list -raw 2>/dev/null | grep "$DISTRIBUTION" | head -1)
         if [ -n "$PUBLISH_INFO" ]; then
           STORAGE=$(echo "$PUBLISH_INFO" | awk '{print $2}')
@@ -378,6 +405,7 @@
         fi
       else
         # Files missing, recreate publish
+        echo "Recreating publish (files missing)..."
         PUBLISH_INFO=$(aptly publish list -raw 2>/dev/null | grep "$DISTRIBUTION" | head -1)
         if [ -n "$PUBLISH_INFO" ]; then
           STORAGE=$(echo "$PUBLISH_INFO" | awk '{print $2}')
@@ -386,19 +414,51 @@
           fi
           sleep 1
         fi
-        rm -rf "/root/.aptly/public/$PUBLISH_PATH" 2>/dev/null || true
+        rm -rf "$APTLY_PATH" 2>/dev/null || true
         rm -rf "$REAL_PATH/dists" 2>/dev/null || true
         aptly publish repo -architectures="$ARCHITECTURE" -distribution="$DISTRIBUTION" -gpg-key="{{ aptly_gpg_email }}" {{ aptly_repo_name }} $PUBLISH_PATH
+        
+        # Verify publish was created
+        if [ ! -d "$APTLY_PATH" ]; then
+          echo "ERROR: Aptly publish directory was not created at $APTLY_PATH"
+          exit 1
+        fi
+        
         # Ensure symlink exists
         mkdir -p "$(dirname "$REAL_PATH")" || true
         if [ -e "$REAL_PATH" ] && [ ! -L "$REAL_PATH" ]; then
           rm -rf "$REAL_PATH" 2>/dev/null || true
         fi
         if [ ! -L "$REAL_PATH" ]; then
-          ln -sf "/root/.aptly/public/$PUBLISH_PATH" "$REAL_PATH"
+          ln -sf "$APTLY_PATH" "$REAL_PATH"
+          echo "Created symlink: $REAL_PATH -> $APTLY_PATH"
         fi
       fi
     fi
+  register: publish_result
+  failed_when: publish_result.rc != 0
+
+- name: Check if aptly publish was created
+  shell: |
+    APTLY_PATH="/root/.aptly/public/var/www/aptly/public"
+    if [ -d "$APTLY_PATH" ]; then
+      echo "=== Aptly publish directory exists ==="
+      find "$APTLY_PATH" -type f | head -20
+      echo ""
+      echo "=== Aptly publish list ==="
+      aptly publish list -raw || echo "No publishes found"
+    else
+      echo "ERROR: Aptly publish directory does not exist at $APTLY_PATH"
+      echo "=== Checking aptly root ==="
+      ls -la /root/.aptly/public/ 2>/dev/null || echo "Directory /root/.aptly/public/ does not exist"
+    fi
+  register: aptly_publish_check
+  changed_when: false
+  failed_when: false
+
+- name: Show aptly publish check result
+  debug:
+    msg: "{{ aptly_publish_check.stdout_lines }}"
 
 - name: Verify Packages file exists after publish
   stat:
@@ -423,6 +483,48 @@
   debug:
     msg: "{{ repo_structure_debug.stdout_lines }}"
   when: repo_structure_debug.stdout_lines | length > 0
+
+- name: Check if aptly publish directory exists after publish
+  stat:
+    path: /root/.aptly/public/var/www/aptly/public
+  register: aptly_publish_dir_after
+
+- name: Ensure parent directory exists
+  file:
+    path: /var/www/aptly
+    state: directory
+    mode: '0755'
+
+- name: Ensure symlink to aptly publish directory exists
+  shell: |
+    APTLY_PATH="/root/.aptly/public/var/www/aptly/public"
+    REAL_PATH="/var/www/aptly/public"
+    
+    # Check if aptly's directory exists
+    if [ -d "$APTLY_PATH" ]; then
+      # Remove if exists as directory or file (but not symlink pointing to correct location)
+      if [ -e "$REAL_PATH" ]; then
+        if [ -L "$REAL_PATH" ]; then
+          # Check if symlink points to correct location
+          CURRENT_TARGET=$(readlink -f "$REAL_PATH" 2>/dev/null || echo "")
+          if [ "$CURRENT_TARGET" != "$APTLY_PATH" ]; then
+            rm -f "$REAL_PATH"
+          fi
+        else
+          # Not a symlink, remove it
+          rm -rf "$REAL_PATH"
+        fi
+      fi
+      # Create symlink if it doesn't exist or points to wrong location
+      if [ ! -L "$REAL_PATH" ] || [ "$(readlink -f "$REAL_PATH" 2>/dev/null)" != "$APTLY_PATH" ]; then
+        ln -sf "$APTLY_PATH" "$REAL_PATH"
+      fi
+    else
+      # If aptly's directory doesn't exist, create regular directory for GPG key
+      mkdir -p "$REAL_PATH"
+      chmod 0755 "$REAL_PATH"
+    fi
+  ignore_errors: yes
 
 - name: Export public GPG key
   command: >
