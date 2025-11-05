@@ -9,3 +9,9 @@ nginx_root: "/var/www/aptly/public"
 aptly_packages_dir: "/opt/packages/my-apt-repo"
 nginx_domain: "apt.example.com"
 nginx_ssl_enabled: false
+
+# Private packages support
+private_packages_enabled: false
+private_component: "private"
+tokens_db_path: "/var/lib/apt-repo/tokens.json"
+tokens_api_port: 8080

@@ -1,0 +1,17 @@
+[Unit]
+Description=Token Authentication API for Private APT Repository
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/usr/local/bin
+ExecStart=/usr/bin/python3 /usr/local/bin/token-auth-api
+Environment="TOKEN_DB_PATH={{ tokens_db_path }}"
+Environment="API_PORT={{ tokens_api_port }}"
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+

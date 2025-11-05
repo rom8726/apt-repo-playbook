@@ -53,6 +53,8 @@
       - nginx
       - certbot
       - python3-certbot-nginx
+      - python3
+      - nginx-extras
     state: present
     update_cache: yes
 
@@ -514,3 +516,117 @@
     minute: "0"
     hour: "3"
     job: "/usr/bin/certbot renew --quiet --post-hook 'systemctl reload nginx'"
+
+# Private packages and token management setup
+- name: Create directory for token database
+  file:
+    path: "{{ tokens_db_path | dirname }}"
+    state: directory
+    mode: '0755'
+  when: private_packages_enabled | default(false)
+
+- name: Copy token manager script
+  copy:
+    src: token-manager.py
+    dest: /usr/local/bin/token-manager
+    mode: '0755'
+  when: private_packages_enabled | default(false)
+
+- name: Copy token manager as Python module
+  copy:
+    src: token-manager.py
+    dest: /usr/local/bin/token_manager.py
+    mode: '0644'
+  when: private_packages_enabled | default(false)
+
+- name: Copy token auth API script
+  copy:
+    src: token-auth-api.py
+    dest: /usr/local/bin/token-auth-api
+    mode: '0755'
+  when: private_packages_enabled | default(false)
+
+- name: Create systemd service for token auth API
+  template:
+    src: token-auth-api.service.j2
+    dest: /etc/systemd/system/token-auth-api.service
+  when: private_packages_enabled | default(false)
+  notify: restart token-auth-api
+
+- name: Enable and start token auth API service
+  systemd:
+    name: token-auth-api
+    enabled: yes
+    state: started
+    daemon_reload: yes
+  when: private_packages_enabled | default(false)
+
+- name: Create private repository if enabled
+  command: >
+    aptly repo create
+    -comment="Private repository for {{ aptly_repo_comment }}"
+    -component={{ private_component }}
+    -distribution={{ aptly_distribution }}
+    {{ aptly_repo_name }}-private
+  when: 
+    - private_packages_enabled | default(false)
+    - ansible_check_mode is not defined or not ansible_check_mode
+  register: private_repo_check
+  changed_when: private_repo_check.rc == 0
+  failed_when: private_repo_check.rc != 0 and "already exists" not in private_repo_check.stderr | default("")
+
+- name: Find private .deb packages
+  find:
+    paths: "{{ aptly_packages_dir }}/private"
+    patterns: "*.deb"
+  register: private_deb_files
+  when: private_packages_enabled | default(false)
+
+- name: Add private .deb packages to private repo
+  command: aptly repo add "{{ aptly_repo_name }}-private" "{{ item.path }}"
+  loop: "{{ private_deb_files.files }}"
+  when: 
+    - private_packages_enabled | default(false)
+    - private_deb_files.matched > 0
+  register: add_private_packages_results
+  failed_when: false
+
+- name: Publish private repository
+  shell: |
+    PUBLISH_PATH="var/www/aptly/public"
+    DISTRIBUTION="{{ aptly_distribution }}"
+    COMPONENT="{{ private_component }}"
+    ARCHITECTURE="{{ aptly_architectures }}"
+    REAL_PATH="/var/www/aptly/public"
+    
+    # Check if private dists directory exists
+    if [ ! -d "$REAL_PATH/dists/$DISTRIBUTION/$COMPONENT" ]; then
+      # Create new publish
+      aptly publish repo -architectures="$ARCHITECTURE" -distribution="$DISTRIBUTION" -gpg-key="{{ aptly_gpg_email }}" {{ aptly_repo_name }}-private $PUBLISH_PATH
+      
+      # Ensure symlink exists
+      if [ ! -L "$REAL_PATH" ]; then
+        rm -rf "$REAL_PATH" 2>/dev/null || true
+        ln -sf "/root/.aptly/public/$PUBLISH_PATH" "$REAL_PATH"
+      fi
+    else
+      # Update existing publish
+      PUBLISH_INFO=$(aptly publish list -raw 2>/dev/null | grep "$DISTRIBUTION.*$COMPONENT" | head -1)
+      if [ -n "$PUBLISH_INFO" ]; then
+        STORAGE=$(echo "$PUBLISH_INFO" | awk '{print $2}')
+        if [ -n "$STORAGE" ]; then
+          aptly publish update $DISTRIBUTION "$STORAGE"
+        fi
+      fi
+    fi
+  when: private_packages_enabled | default(false)
+  register: private_publish_result
+  failed_when: false
+
+- name: Setup cron job for token cleanup
+  cron:
+    name: "Cleanup expired tokens"
+    minute: "0"
+    hour: "2"
+    job: "/usr/local/bin/token-manager --db {{ tokens_db_path }} cleanup"
+  when: private_packages_enabled | default(false)

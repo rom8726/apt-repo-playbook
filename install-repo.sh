@@ -7,6 +7,7 @@ REPO_NAME="${1:-floxyctl}"
 REPO_DOMAIN="${REPO_DOMAIN:-roman2.chudov.fvds.ru}"
 REPO_DISTRIBUTION="${REPO_DISTRIBUTION:-stable}"
 REPO_COMPONENT="${REPO_COMPONENT:-${REPO_NAME}}"
+REPO_TOKEN="${2:-}"
 
 # Determine protocol (HTTP or HTTPS)
 PROTOCOL="https"
@@ -20,6 +21,9 @@ SOURCES_LIST="/etc/apt/sources.list.d/${REPO_NAME}.list"
 
 echo "Setting up APT repository: ${REPO_NAME}"
 echo "URL: ${REPO_URL}"
+if [ -n "${REPO_TOKEN}" ]; then
+    echo "Token: ${REPO_TOKEN:0:8}... (private repository)"
+fi
 echo ""
 
 # Check if we are root
@@ -40,7 +44,15 @@ fi
 # Add repository
 echo ""
 echo "Adding repository to sources.list..."
-echo "deb ${REPO_URL} ${REPO_DISTRIBUTION} ${REPO_COMPONENT}" | tee "${SOURCES_LIST}"
+if [ -n "${REPO_TOKEN}" ]; then
+    # Private repository with token
+    echo "deb [signed-by=/usr/share/keyrings/${REPO_NAME}-archive-keyring.gpg] ${REPO_URL}?token=${REPO_TOKEN} ${REPO_DISTRIBUTION} ${REPO_COMPONENT}" | tee "${SOURCES_LIST}"
+    echo "Private repository with token configured"
+else
+    # Public repository
+    echo "deb ${REPO_URL} ${REPO_DISTRIBUTION} ${REPO_COMPONENT}" | tee "${SOURCES_LIST}"
+    echo "Public repository configured"
+fi
 echo "Repository added to ${SOURCES_LIST}"
 
 # Update apt cache
